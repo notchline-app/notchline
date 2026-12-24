@@ -1,0 +1,44 @@
+# Sends an update to everybody, or stops one. Runs when something is pushed to the branch "outbox".
+# send.json: { "do": "publish" | "stop", "version": "1.1.0", "title": "…" }
+name: Send
+on:
+  push:
+    branches: [outbox]
+permissions:
+  contents: write
+concurrency: send
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Send
+        run: |
+          set -euo pipefail
+          what=$(jq -r .do send.json); version=$(jq -r .version send.json); title=$(jq -r .title send.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [ "$what" = stop ]; then
+            # the version before it is the latest again; whoever has this one keeps it
+            gh release edit "v$version" --prerelease --latest=false
+          elif [ "$what" = publish ]; then
+            # as a draft first: nobody sees it before everything is there
+            old=$(gh release view "v$version" --json isDraft -q .isDraft 2>/dev/null || echo none)
+            [ "$old" != false ] || { echo "$version has been sent already"; exit 1; }
+            [ "$old" = none ] || gh release delete "v$version" --yes
+            gh release create "v$version" --draft --target main --title "$title" --notes-file notes.md files/*
+            gh release edit "v$version" --draft=false --latest
+            for i in $(seq 20); do
+              now=$(curl -fsSL "https://github.com/$GH_REPO/releases/latest/download/latest.json" | jq -r .version || true)
+              [ "$now" = "$version" ] && break
+              sleep 6
+            done
+            [ "$now" = "$version" ]
+          else
+            exit 1
+          fi
+      - name: Empty the outbox
+        run: git push origin --delete outbox
